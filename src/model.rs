@@ -8,6 +8,10 @@ use serde_json::Value;
 use std::borrow::Cow;
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
 use std::env;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -403,6 +407,12 @@ impl StaticModel {
         let dim = self.embeddings.ncols();
         let mut sum = vec![0.0_f32; dim];
         let mut cnt = 0usize;
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
+        let use_sse2 = is_x86_feature_detected!("sse2");
+
         for &id in &ids {
             let tok = id as usize;
             let row_idx = self
@@ -413,23 +423,461 @@ impl StaticModel {
                 .unwrap_or(tok);
             let scale = self.weights.as_ref().and_then(|w| w.get(tok)).copied().unwrap_or(1.0);
             let row = self.embeddings.row(row_idx);
-            for (s, &v) in sum.iter_mut().zip(row.iter()) {
-                *s += v * scale;
+            let row_slice = row.as_slice().unwrap();
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_avx2 {
+                    unsafe { pool_row_avx2(&mut sum, row_slice, scale) };
+                } else if use_sse2 {
+                    unsafe { pool_row_sse2(&mut sum, row_slice, scale) };
+                } else {
+                    for (s, &v) in sum.iter_mut().zip(row_slice.iter()) {
+                        *s += v * scale;
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe { pool_row_neon(&mut sum, row_slice, scale) };
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                for (s, &v) in sum.iter_mut().zip(row_slice.iter()) {
+                    *s += v * scale;
+                }
             }
             cnt += 1;
         }
+
         let denom = cnt.max(1) as f32;
-        for x in &mut sum {
-            *x /= denom;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if use_avx2 {
+                unsafe {
+                    div_scalar_avx2(&mut sum, denom);
+                    if self.normalize {
+                        let norm = l2_norm_avx2(&sum).max(1e-12);
+                        div_scalar_avx2(&mut sum, norm);
+                    }
+                }
+            } else if use_sse2 {
+                unsafe {
+                    div_scalar_sse2(&mut sum, denom);
+                    if self.normalize {
+                        let norm = l2_norm_sse2(&sum).max(1e-12);
+                        div_scalar_sse2(&mut sum, norm);
+                    }
+                }
+            } else {
+                for x in &mut sum { *x /= denom; }
+                if self.normalize {
+                    let norm = sum.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-12);
+                    for x in &mut sum { *x /= norm; }
+                }
+            }
         }
-        if self.normalize {
-            let norm = sum.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-12);
-            for x in &mut sum {
-                *x /= norm;
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe {
+                div_scalar_neon(&mut sum, denom);
+                if self.normalize {
+                    let norm = l2_norm_neon(&sum).max(1e-12);
+                    div_scalar_neon(&mut sum, norm);
+                }
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            for x in &mut sum { *x /= denom; }
+            if self.normalize {
+                let norm = sum.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-12);
+                for x in &mut sum { *x /= norm; }
             }
         }
         sum
     }
+}
+
+// ── SIMD helpers ─────────────────────────────────────────────────────────────
+
+/// Accumulate `row * scale` into `sum` using AVX2+FMA (8 f32 lanes).
+///
+/// # Safety
+/// Caller must ensure AVX2 and FMA3 are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pool_row_avx2(sum: &mut [f32], row: &[f32], scale: f32) {
+    let scale_vec = _mm256_set1_ps(scale);
+    let len = row.len();
+    let chunks = len / 8;
+    let sum_ptr = sum.as_mut_ptr();
+    let row_ptr = row.as_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(row_ptr.add((i + 2) * 8) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(sum_ptr.add((i + 2) * 8) as *const i8, _MM_HINT_T0);
+        
+        let s0 = _mm256_loadu_ps(sum_ptr.add(i * 8));
+        let r0 = _mm256_loadu_ps(row_ptr.add(i * 8));
+        _mm256_storeu_ps(sum_ptr.add(i * 8), _mm256_fmadd_ps(r0, scale_vec, s0));
+        
+        let s1 = _mm256_loadu_ps(sum_ptr.add((i + 1) * 8));
+        let r1 = _mm256_loadu_ps(row_ptr.add((i + 1) * 8));
+        _mm256_storeu_ps(sum_ptr.add((i + 1) * 8), _mm256_fmadd_ps(r1, scale_vec, s1));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let s = _mm256_loadu_ps(sum_ptr.add(i * 8));
+        let r = _mm256_loadu_ps(row_ptr.add(i * 8));
+        _mm256_storeu_ps(sum_ptr.add(i * 8), _mm256_fmadd_ps(r, scale_vec, s));
+        i += 1;
+    }
+    
+    for j in (chunks * 8)..len {
+        sum[j] += row[j] * scale;
+    }
+}
+
+/// Accumulate `row * scale` into `sum` using SSE2 (4 f32 lanes).
+///
+/// # Safety
+/// Caller must ensure SSE2 is available (always true on x86_64).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn pool_row_sse2(sum: &mut [f32], row: &[f32], scale: f32) {
+    let scale_vec = _mm_set1_ps(scale);
+    let len = row.len();
+    let chunks = len / 4;
+    let sum_ptr = sum.as_mut_ptr();
+    let row_ptr = row.as_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(row_ptr.add((i + 2) * 4) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(sum_ptr.add((i + 2) * 4) as *const i8, _MM_HINT_T0);
+        
+        let s0 = _mm_loadu_ps(sum_ptr.add(i * 4));
+        let r0 = _mm_loadu_ps(row_ptr.add(i * 4));
+        _mm_storeu_ps(sum_ptr.add(i * 4), _mm_add_ps(s0, _mm_mul_ps(r0, scale_vec)));
+        
+        let s1 = _mm_loadu_ps(sum_ptr.add((i + 1) * 4));
+        let r1 = _mm_loadu_ps(row_ptr.add((i + 1) * 4));
+        _mm_storeu_ps(sum_ptr.add((i + 1) * 4), _mm_add_ps(s1, _mm_mul_ps(r1, scale_vec)));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let s = _mm_loadu_ps(sum_ptr.add(i * 4));
+        let r = _mm_loadu_ps(row_ptr.add(i * 4));
+        _mm_storeu_ps(sum_ptr.add(i * 4), _mm_add_ps(s, _mm_mul_ps(r, scale_vec)));
+        i += 1;
+    }
+    
+    for j in (chunks * 4)..len {
+        sum[j] += row[j] * scale;
+    }
+}
+
+/// Divide all elements by a scalar using AVX2.
+///
+/// # Safety
+/// Caller must ensure AVX2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn div_scalar_avx2(data: &mut [f32], scalar: f32) {
+    let inv = _mm256_set1_ps(1.0 / scalar);
+    let len = data.len();
+    let chunks = len / 8;
+    let ptr = data.as_mut_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(ptr.add((i + 2) * 8) as *const i8, _MM_HINT_T0);
+        
+        let v0 = _mm256_loadu_ps(ptr.add(i * 8));
+        let v1 = _mm256_loadu_ps(ptr.add((i + 1) * 8));
+        _mm256_storeu_ps(ptr.add(i * 8), _mm256_mul_ps(v0, inv));
+        _mm256_storeu_ps(ptr.add((i + 1) * 8), _mm256_mul_ps(v1, inv));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = _mm256_loadu_ps(ptr.add(i * 8));
+        _mm256_storeu_ps(ptr.add(i * 8), _mm256_mul_ps(v, inv));
+        i += 1;
+    }
+    
+    for j in (chunks * 8)..len {
+        data[j] /= scalar;
+    }
+}
+
+/// Divide all elements by a scalar using SSE2.
+///
+/// # Safety
+/// Caller must ensure SSE2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn div_scalar_sse2(data: &mut [f32], scalar: f32) {
+    let inv = _mm_set1_ps(1.0 / scalar);
+    let len = data.len();
+    let chunks = len / 4;
+    let ptr = data.as_mut_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(ptr.add((i + 2) * 4) as *const i8, _MM_HINT_T0);
+        
+        let v0 = _mm_loadu_ps(ptr.add(i * 4));
+        let v1 = _mm_loadu_ps(ptr.add((i + 1) * 4));
+        _mm_storeu_ps(ptr.add(i * 4), _mm_mul_ps(v0, inv));
+        _mm_storeu_ps(ptr.add((i + 1) * 4), _mm_mul_ps(v1, inv));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = _mm_loadu_ps(ptr.add(i * 4));
+        _mm_storeu_ps(ptr.add(i * 4), _mm_mul_ps(v, inv));
+        i += 1;
+    }
+    
+    for j in (chunks * 4)..len {
+        data[j] /= scalar;
+    }
+}
+
+/// Compute L2 norm using AVX2+FMA (sum of squares, horizontal add, sqrt).
+///
+/// # Safety
+/// Caller must ensure AVX2 and FMA3 are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn l2_norm_avx2(data: &[f32]) -> f32 {
+    let len = data.len();
+    let chunks = len / 8;
+    let ptr = data.as_ptr();
+    
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(ptr.add((i + 2) * 8) as *const i8, _MM_HINT_T0);
+        
+        let v0 = _mm256_loadu_ps(ptr.add(i * 8));
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        
+        let v1 = _mm256_loadu_ps(ptr.add((i + 1) * 8));
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = _mm256_loadu_ps(ptr.add(i * 8));
+        acc0 = _mm256_fmadd_ps(v, v, acc0);
+        i += 1;
+    }
+    
+    // Combine accumulators
+    acc0 = _mm256_add_ps(acc0, acc1);
+    
+    // Horizontal sum
+    let hi = _mm256_extractf128_ps::<1>(acc0);
+    let lo = _mm256_castps256_ps128(acc0);
+    let sum128 = _mm_add_ps(lo, hi);
+    let hi64 = _mm_movehl_ps(sum128, sum128);
+    let sum64 = _mm_add_ss(sum128, hi64);
+    let hi32 = _mm_movehdup_ps(sum64);
+    let sum32 = _mm_add_ss(sum64, hi32);
+    let mut result = _mm_cvtss_f32(sum32);
+    
+    for j in (chunks * 8)..len {
+        result += data[j] * data[j];
+    }
+    result.sqrt()
+}
+
+/// Compute L2 norm using SSE2 (sum of squares, horizontal add, sqrt).
+///
+/// # Safety
+/// Caller must ensure SSE2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn l2_norm_sse2(data: &[f32]) -> f32 {
+    let len = data.len();
+    let chunks = len / 4;
+    let ptr = data.as_ptr();
+    
+    let mut acc0 = _mm_setzero_ps();
+    let mut acc1 = _mm_setzero_ps();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        _mm_prefetch(ptr.add((i + 2) * 4) as *const i8, _MM_HINT_T0);
+        
+        let v0 = _mm_loadu_ps(ptr.add(i * 4));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, v0));
+        
+        let v1 = _mm_loadu_ps(ptr.add((i + 1) * 4));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, v1));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = _mm_loadu_ps(ptr.add(i * 4));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(v, v));
+        i += 1;
+    }
+    
+    // Combine accumulators
+    acc0 = _mm_add_ps(acc0, acc1);
+    
+    // Horizontal sum
+    let hi64 = _mm_movehl_ps(acc0, acc0);
+    let sum64 = _mm_add_ps(acc0, hi64);
+    let hi32 = _mm_movehdup_ps(sum64);
+    let sum32 = _mm_add_ss(sum64, hi32);
+    let mut result = _mm_cvtss_f32(sum32);
+    
+    for j in (chunks * 4)..len {
+        result += data[j] * data[j];
+    }
+    result.sqrt()
+}
+
+// ── ARM NEON helpers ────────────────────────────────────────────────────────
+
+/// Accumulate `row * scale` into `sum` using NEON (4 f32 lanes).
+///
+/// # Safety
+/// Caller must ensure NEON is available (always true on aarch64).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pool_row_neon(sum: &mut [f32], row: &[f32], scale: f32) {
+    let scale_vec = vdupq_n_f32(scale);
+    let len = row.len();
+    let chunks = len / 4;
+    let sum_ptr = sum.as_mut_ptr();
+    let row_ptr = row.as_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        core::intrinsics::prefetch_read_data(row_ptr.add((i + 2) * 4), 3);
+        core::intrinsics::prefetch_read_data(sum_ptr.add((i + 2) * 4), 3);
+        
+        let s0 = vld1q_f32(sum_ptr.add(i * 4));
+        let r0 = vld1q_f32(row_ptr.add(i * 4));
+        vst1q_f32(sum_ptr.add(i * 4), vmlaq_f32(s0, r0, scale_vec));
+        
+        let s1 = vld1q_f32(sum_ptr.add((i + 1) * 4));
+        let r1 = vld1q_f32(row_ptr.add((i + 1) * 4));
+        vst1q_f32(sum_ptr.add((i + 1) * 4), vmlaq_f32(s1, r1, scale_vec));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let s = vld1q_f32(sum_ptr.add(i * 4));
+        let r = vld1q_f32(row_ptr.add(i * 4));
+        vst1q_f32(sum_ptr.add(i * 4), vmlaq_f32(s, r, scale_vec));
+        i += 1;
+    }
+    
+    for j in (chunks * 4)..len {
+        sum[j] += row[j] * scale;
+    }
+}
+
+/// Divide all elements by a scalar using NEON.
+///
+/// # Safety
+/// Caller must ensure NEON is available.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn div_scalar_neon(data: &mut [f32], scalar: f32) {
+    let inv = vdupq_n_f32(1.0 / scalar);
+    let len = data.len();
+    let chunks = len / 4;
+    let ptr = data.as_mut_ptr();
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        core::intrinsics::prefetch_read_data(ptr.add((i + 2) * 4), 3);
+
+        let v0 = vld1q_f32(ptr.add(i * 4));
+        let v1 = vld1q_f32(ptr.add((i + 1) * 4));
+        vst1q_f32(ptr.add(i * 4), vmulq_f32(v0, inv));
+        vst1q_f32(ptr.add((i + 1) * 4), vmulq_f32(v1, inv));
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = vld1q_f32(ptr.add(i * 4));
+        vst1q_f32(ptr.add(i * 4), vmulq_f32(v, inv));
+        i += 1;
+    }
+    
+    for j in (chunks * 4)..len {
+        data[j] /= scalar;
+    }
+}
+
+/// Compute L2 norm using NEON (sum of squares, horizontal add, sqrt).
+///
+/// # Safety
+/// Caller must ensure NEON is available.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn l2_norm_neon(data: &[f32]) -> f32 {
+    let len = data.len();
+    let chunks = len / 4;
+    let ptr = data.as_ptr();
+    
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    
+    let mut i = 0;
+    while i + 1 < chunks {
+        core::intrinsics::prefetch_read_data(ptr.add((i + 2) * 4), 3);
+        
+        let v0 = vld1q_f32(ptr.add(i * 4));
+        acc0 = vmlaq_f32(acc0, v0, v0);
+        
+        let v1 = vld1q_f32(ptr.add((i + 1) * 4));
+        acc1 = vmlaq_f32(acc1, v1, v1);
+        
+        i += 2;
+    }
+    
+    while i < chunks {
+        let v = vld1q_f32(ptr.add(i * 4));
+        acc0 = vmlaq_f32(acc0, v, v);
+        i += 1;
+    }
+    
+    // Combine accumulators
+    acc0 = vaddq_f32(acc0, acc1);
+    
+    // Horizontal add: acc[0] + acc[1] + acc[2] + acc[3]
+    let pair = vadd_f32(vget_low_f32(acc0), vget_high_f32(acc0));
+    let sum = vget_lane_f32(vpadd_f32(pair, pair), 0);
+    let mut result = sum;
+    
+    for j in (chunks * 4)..len {
+        result += data[j] * data[j];
+    }
+    result.sqrt()
 }
 
 fn resolve_model_files<P: AsRef<Path>>(
