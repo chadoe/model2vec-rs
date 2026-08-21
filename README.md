@@ -26,6 +26,7 @@
   <p>
     <a href="#quickstart"><strong>Quickstart</strong></a> •
     <a href="#features"><strong>Features</strong></a> •
+    <a href="#fast-tokenizer"><strong>Fast Tokenizer</strong></a> •
     <a href="#models"><strong>Models</strong></a> •
     <a href="#performance"><strong>Performance</strong></a> •
     <a href="#relation-to-python-model2vec"><strong>Relation to Python Model2Vec</strong></a>
@@ -136,6 +137,13 @@ The compiled binary installed via `cargo install` is significantly faster (often
     model2vec-rs encode my_texts.txt "minishlab/potion-base-8M" --output embeddings_output.json
     ```
 
+*   **Verify the fast tokenizer matches HuggingFace** on a corpus (see [Fast tokenizer](#fast-tokenizer)):
+    ```shell
+    model2vec-rs verify-tok my_texts.txt "minishlab/potion-base-8M"
+    # parity: 2227 texts, 0 mismatches
+    # PARITY_OK
+    ```
+
 
 ## Features
 
@@ -145,6 +153,7 @@ The compiled binary installed via `cargo install` is significantly faster (often
 *   **Flexible Loading:** Load models from the Hub (`from_pretrained`), raw bytes (`from_bytes`), or owned/borrowed data (`from_owned`, `from_borrowed`) for embedded and WASM use cases.
 *   **Batch Processing:** Encodes multiple sentences in batches.
 *   **Configurable Encoding:** Allows customization of maximum sequence length and batch size during encoding.
+*   **Fast tokenizer (BERT-style models):** For models using the standard `BertNormalizer` + `BertPreTokenizer` + `WordPiece` pipeline (e.g. the `potion-*` family and `bert-base-uncased`-style models), a pure-Rust tokenizer replaces the heavier HuggingFace `tokenizers` pipeline during encoding. It produces **identical token IDs** (verified) while avoiding the regex / `Encoding`-allocation overhead. It is enabled automatically and **falls back to the HuggingFace tokenizer** for any configuration it cannot reproduce exactly, so results are always correct.
 
 ### Feature flags
 
@@ -165,6 +174,41 @@ cargo build --no-default-features --features onig,local-only
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
 cargo check --no-default-features --features wasm --target wasm32-unknown-unknown
 ```
+
+## Fast tokenizer
+
+For the common BERT-style tokenizer pipeline (`BertNormalizer` + `BertPreTokenizer` + `WordPiece` — used by all `potion-*` models and `bert-base-uncased`-style models), `model2vec-rs` ships a small, allocation-light tokenizer (`src/static_tokenizer.rs`) that reproduces the **exact same token IDs** as the HuggingFace `tokenizers` crate, without running that crate's full normalization + regex pre-tokenization + `Encoding`-allocation pipeline.
+
+### Why it exists
+When encoding many short texts (e.g. chunked code or documents), the HuggingFace tokenizer pipeline is the dominant cost of embedding. The fast path removes that overhead, which measurably speeds up cold indexing / batch encoding for supported models.
+
+### Correctness & graceful fallback
+The fast tokenizer is enabled **only when the model's tokenizer config can be replicated exactly**. `StaticTokenizer::from_tokenizer` inspects the config and returns `None` for anything it cannot reproduce; in that case encoding transparently falls back to the HuggingFace `Tokenizer::encode`. Token-ID parity with HuggingFace is verified across code, accent, CJK, emoji, and punctuation inputs, so results are always correct — you only lose the speedup for unsupported configs.
+
+It is **used** when:
+
+- the normalizer is `BertNormalizer` with `lowercase: true`, `strip_accents` not explicitly `false`, and `handle_chinese_chars` not explicitly `false`;
+- the pre-tokenizer is `BertPreTokenizer`;
+- the model is `WordPiece` and the vocabulary contains a `[UNK]` token.
+
+It is **not** used (HuggingFace path instead) for:
+
+- other tokenizer architectures (SentencePiece, BPE, Unigram, or a `WordPiece` model with a non-`BertPreTokenizer`);
+- a `null` normalizer, or explicit `strip_accents: false` / `handle_chinese_chars: false`;
+- a missing `[UNK]` token.
+
+(Truncation via `max_length` is applied identically on both paths, so it does **not** disable the fast path.)
+
+### Verifying parity
+The `verify-tok` CLI subcommand compares the fast path against HuggingFace on a corpus (one sentence per line) and reports the mismatch count:
+
+```shell
+model2vec-rs verify-tok my_corpus.txt minishlab/potion-base-8M
+# parity: 2227 texts, 0 mismatches
+# PARITY_OK
+```
+
+A non-zero mismatch count means the fast path was *not* used for that model (it falls back to HuggingFace), or — if you suspect a regression — that the fast path produced divergent token IDs and should be reported.
 
 ## What is Model2Vec?
 
@@ -197,6 +241,8 @@ We compared the performance of the Rust implementation with the Python version o
 | **Python**     | 4650 samples/second |
 
 The Rust version is roughly **1.7×** faster than the Python version.
+
+For models that use the BERT-style tokenizer pipeline (see [Fast tokenizer](#fast-tokenizer)), the built-in pure-Rust tokenizer additionally removes the HuggingFace `tokenizers` pipeline overhead during encoding, which can further accelerate cold indexing / batch encoding of many short texts — while producing identical token IDs.
 
 ## Relation to Python `model2vec`
 

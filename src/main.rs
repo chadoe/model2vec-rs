@@ -4,8 +4,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-mod model;
-use model::StaticModel;
+use model2vec_rs::model::StaticModel;
 
 fn write_output<T: serde::Serialize + std::fmt::Debug>(data: &T, path: Option<String>) -> Result<()> {
     match path {
@@ -48,6 +47,14 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Verify the fast tokenizer produces identical token IDs to the HF
+    /// tokenizer on a corpus (one sentence per line, or a single string).
+    VerifyTok {
+        /// Input text or path to file (one sentence per line)
+        input: String,
+        /// HF repo ID or local path
+        model: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -69,6 +76,21 @@ fn main() -> Result<()> {
         } => {
             let embedding = StaticModel::from_pretrained(&model, None, None, None)?.encode_single(&sentence);
             write_output(&embedding, output)?;
+        }
+        Commands::VerifyTok { input, model } => {
+            let texts: Vec<String> = if Path::new(&input).exists() {
+                std::fs::read_to_string(&input)?.lines().map(str::to_string).collect()
+            } else {
+                vec![input]
+            };
+            let m = StaticModel::from_pretrained(&model, None, None, None)?;
+            let (total, mismatches) = m.parity(&texts);
+            eprintln!("parity: {total} texts, {mismatches} mismatches");
+            if mismatches == 0 {
+                println!("PARITY_OK");
+            } else {
+                println!("PARITY_FAIL");
+            }
         }
     }
     Ok(())

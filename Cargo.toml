@@ -29,6 +29,8 @@ wasm         = ["local-only",
 
 [dependencies]
 tokenizers = { version = "0.21", default-features = false }
+unicode-normalization = "0.1"
+unicode-general-category = "0.6"
 safetensors = "0.5"
 ndarray = "0.15"
 hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optional = true }

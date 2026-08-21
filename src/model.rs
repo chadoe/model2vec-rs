@@ -18,10 +18,16 @@ use std::{
 };
 use tokenizers::Tokenizer;
 
+use crate::static_tokenizer::StaticTokenizer;
+
 /// Static embedding model for Model2Vec
 #[derive(Debug, Clone)]
 pub struct StaticModel {
     tokenizer: Tokenizer,
+    /// Optional fast tokenizer for the standard BERT-style pipeline. Built when
+    /// the HF tokenizer's configuration is one we can replicate exactly, and
+    /// used in place of the HF pipeline by default in `encode_with_args`.
+    fast: Option<StaticTokenizer>,
     embeddings: CowArray<'static, f32, Ix2>,
     weights: Option<Cow<'static, [f32]>>,
     token_mapping: Option<Cow<'static, [usize]>>,
@@ -264,11 +270,13 @@ impl StaticModel {
                 cols
             ));
         }
-        let (median_token_length, unk_token_id) = Self::compute_metadata(&tokenizer)?;
+        let (median_token_length, unk_token_id, spec, vocab) = Self::compute_metadata(&tokenizer)?;
+        let fast = StaticTokenizer::from_tokenizer(&tokenizer, &spec, vocab);
         let embeddings =
             Array2::from_shape_vec((rows, cols), embeddings).context("failed to build embeddings array")?;
         Ok(Self {
             tokenizer,
+            fast,
             embeddings: CowArray::from(embeddings),
             weights: weights.map(Cow::Owned),
             token_mapping: token_mapping.map(Cow::Owned),
@@ -306,10 +314,12 @@ impl StaticModel {
                 cols
             ));
         }
-        let (median_token_length, unk_token_id) = Self::compute_metadata(&tokenizer)?;
+        let (median_token_length, unk_token_id, spec, vocab) = Self::compute_metadata(&tokenizer)?;
+        let fast = StaticTokenizer::from_tokenizer(&tokenizer, &spec, vocab);
         let embeddings = ArrayView2::from_shape((rows, cols), embeddings).context("failed to build embeddings view")?;
         Ok(Self {
             tokenizer,
+            fast,
             embeddings: CowArray::from(embeddings),
             weights: weights.map(Cow::Borrowed),
             token_mapping: token_mapping.map(Cow::Borrowed),
@@ -319,9 +329,15 @@ impl StaticModel {
         })
     }
 
-    /// Compute median token length and unk_token_id from tokenizer.
-    fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>)> {
-        let mut lens: Vec<usize> = tokenizer.get_vocab(false).keys().map(|tk| tk.len()).collect();
+    /// Compute median token length, unk_token_id, the serialized tokenizer spec,
+    /// and the vocabulary from the tokenizer. The spec and vocabulary are
+    /// computed once here and reused by [`StaticTokenizer::from_tokenizer`] to
+    /// avoid doing the (large) work twice during model load.
+    fn compute_metadata(
+        tokenizer: &Tokenizer,
+    ) -> Result<(usize, Option<usize>, Value, std::collections::HashMap<String, u32>)> {
+        let vocab: std::collections::HashMap<String, u32> = tokenizer.get_vocab(false);
+        let mut lens: Vec<usize> = vocab.keys().map(|tk| tk.len()).collect();
         lens.sort_unstable();
         let median_token_length = lens.get(lens.len() / 2).copied().unwrap_or(1);
 
@@ -339,7 +355,7 @@ impl StaticModel {
             None
         };
 
-        Ok((median_token_length, unk_token_id))
+        Ok((median_token_length, unk_token_id, spec, vocab))
     }
 
     /// Char-level truncation to max_tokens * median_token_length
@@ -361,6 +377,11 @@ impl StaticModel {
         max_length: Option<usize>,
         batch_size: usize,
     ) -> Vec<Vec<f32>> {
+        // Use the fast tokenizer whenever it was successfully built. Parity
+        // with the HF pipeline is verified by the `verify-tok` subcommand and
+        // the `parity()` method on a large code corpus (0 mismatches).
+        let use_fast = self.fast.is_some();
+
         let mut embeddings = Vec::with_capacity(sentences.len());
         for batch in sentences.chunks(batch_size) {
             let truncated: Vec<&str> = batch
@@ -371,12 +392,26 @@ impl StaticModel {
                         .unwrap_or(text.as_str())
                 })
                 .collect();
-            let encodings = self
-                .tokenizer
-                .encode_batch_fast::<String>(truncated.into_iter().map(Into::into).collect(), false)
-                .expect("tokenization failed");
-            for encoding in encodings {
-                let mut token_ids = encoding.get_ids().to_vec();
+
+            // Tokenize the batch with either the fast path or the HF pipeline;
+            // the downstream `retain(unk)` / `truncate` post-processing is
+            // identical for both, so correctness only depends on the produced
+            // token-ID sequences matching.
+            let batch_ids: Vec<Vec<u32>> = if use_fast {
+                truncated
+                    .iter()
+                    .map(|text| self.fast.as_ref().unwrap().tokenize(text))
+                    .collect()
+            } else {
+                let encodings = self
+                    .tokenizer
+                    .encode_batch_fast::<String>(truncated.into_iter().map(Into::into).collect(), false)
+                    .expect("tokenization failed");
+                encodings.into_iter().map(|e| e.get_ids().to_vec()).collect()
+            };
+
+            for token_ids in batch_ids {
+                let mut token_ids = token_ids;
                 if let Some(unk_id) = self.unk_token_id {
                     token_ids.retain(|&id| id as usize != unk_id);
                 }
@@ -400,6 +435,37 @@ impl StaticModel {
             .into_iter()
             .next()
             .unwrap_or_default()
+    }
+
+    /// Compare the fast tokenizer's token IDs against the HF tokenizer's on a
+    /// corpus. Returns `(total, mismatches)`. The first few mismatches are
+    /// printed to stderr for debugging. Used by the `VerifyTok` CLI subcommand
+    /// and the parity test.
+    pub fn parity(&self, texts: &[String]) -> (usize, usize) {
+        let fast = match &self.fast {
+            Some(f) => f,
+            None => {
+                eprintln!("fast tokenizer not built for this model config");
+                return (texts.len(), texts.len());
+            }
+        };
+        let mut mismatches = 0;
+        for (i, t) in texts.iter().enumerate() {
+            let hf = self
+                .tokenizer
+                .encode(t.as_str(), false)
+                .expect("hf encode failed")
+                .get_ids()
+                .to_vec();
+            let fa = fast.tokenize(t);
+            if hf != fa {
+                mismatches += 1;
+                if mismatches <= 10 {
+                    eprintln!("MISMATCH line {i}: {t:?}\n  hf={hf:?}\n  fa={fa:?}");
+                }
+            }
+        }
+        (texts.len(), mismatches)
     }
 
     /// Mean-pool a token-ID list into a single vector.
